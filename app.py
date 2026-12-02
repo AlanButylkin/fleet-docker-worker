@@ -178,6 +178,7 @@ async def health() -> dict[str, Any]:
     capabilities = ["http", "get", "post", "put", "patch", "delete", "head"]
     if ENABLE_PLAYWRIGHT:
         capabilities.append("playwright")
+    capabilities.append("run_code")
     return {
         "ok": True,
         "worker_id": WORKER_ID,
@@ -185,6 +186,93 @@ async def health() -> dict[str, Any]:
         "capabilities": capabilities,
         "timestamp": _utc_iso(),
     }
+
+
+@app.post("/run-code")
+async def run_code(request: Request) -> JSONResponse:
+    if not _is_authorized(request):
+        return JSONResponse(status_code=401, content={"ok": False, "error": "unauthorized"})
+    import asyncio
+    import sys
+    import tempfile
+
+    start = time.perf_counter()
+    try:
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get("code"), str) or not body["code"].strip():
+            raise ValueError("JSON body must contain non-empty string 'code'")
+    except Exception as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": f"invalid payload: {exc}"})
+
+    request_id = str(body.get("request_id") or uuid.uuid4())
+    code_src = body["code"]
+    input_obj = body.get("input")
+    timeout_sec = max(1.0, min(float(body.get("timeout_sec") or 60.0), 120.0))
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            tf.write(code_src)
+            tmp_path = tf.name
+        sub_env = os.environ.copy()
+        sub_env["FLEET_INPUT_JSON"] = json.dumps(input_obj if input_obj is not None else {})
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            tmp_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=sub_env,
+        )
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            elapsed_ms = int((time.perf_counter() - start) * 1000)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "request_id": request_id,
+                    "ok": False,
+                    "worker_id": WORKER_ID,
+                    "provider": PROVIDER_NAME,
+                    "exit_code": -1,
+                    "stdout": "",
+                    "stderr": "",
+                    "result": None,
+                    "elapsed_ms": elapsed_ms,
+                    "error": f"code execution timed out after {timeout_sec}s",
+                },
+            )
+        stdout_str = out_b.decode("utf-8", errors="replace")
+        stderr_str = err_b.decode("utf-8", errors="replace")
+        parsed_result: Any = None
+        try:
+            parsed_result = json.loads(stdout_str.strip()) if stdout_str.strip() else None
+        except Exception:
+            parsed_result = None
+        elapsed_ms = int((time.perf_counter() - start) * 1000)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "request_id": request_id,
+                "ok": proc.returncode == 0,
+                "worker_id": WORKER_ID,
+                "provider": PROVIDER_NAME,
+                "exit_code": proc.returncode,
+                "stdout": stdout_str,
+                "stderr": stderr_str,
+                "result": parsed_result,
+                "elapsed_ms": elapsed_ms,
+                "error": None if proc.returncode == 0 else (stderr_str.strip()[:400] or f"exit_code={proc.returncode}"),
+            },
+        )
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 async def _run_httpx(
