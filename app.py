@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import os
+import re
 import socket
 import time
 import uuid
@@ -432,6 +434,238 @@ async def execute(request: Request) -> JSONResponse:
                 error=f"{type(exc).__name__}: {exc}",
             ).model_dump(),
         )
+
+
+def _extract_html(html: str, pattern: Optional[str] = None, flags: str = "g", max_matches: int = 500) -> dict[str, Any]:
+    if not isinstance(html, str):
+        raise ValueError("html must be a string")
+    title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", html, flags=re.IGNORECASE)
+    title = re.sub(r"\s+", " ", title_m.group(1)).strip() if title_m else ""
+    matches: list[str] = []
+    if isinstance(pattern, str) and pattern:
+        re_flags = 0
+        if "i" in flags:
+            re_flags |= re.IGNORECASE
+        if "m" in flags:
+            re_flags |= re.MULTILINE
+        if "s" in flags:
+            re_flags |= re.DOTALL
+        compiled = re.compile(pattern, re_flags)
+        seen: set[str] = set()
+        cap = min(max(1, int(max_matches or 500)), 5000)
+        for m in compiled.finditer(html):
+            val = m.group(1) if m.lastindex else m.group(0)
+            if val not in seen:
+                seen.add(val)
+                matches.append(val)
+                if len(matches) >= cap:
+                    break
+    return {"title": title, "html_bytes": len(html), "match_count": len(matches), "matches": matches}
+
+
+async def _run_code_payload(inp: dict[str, Any]) -> dict[str, Any]:
+    import asyncio
+    import sys
+    import tempfile
+
+    code_src = inp.get("code")
+    if not isinstance(code_src, str) or not code_src.strip():
+        raise ValueError("code must be a non-empty string")
+    input_obj = inp.get("input")
+    timeout_sec = max(1.0, min(float(inp.get("timeout_sec") or 60.0), 120.0))
+    start = time.perf_counter()
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            tf.write(code_src)
+            tmp_path = tf.name
+        sub_env = os.environ.copy()
+        sub_env["FLEET_INPUT_JSON"] = json.dumps(input_obj if input_obj is not None else {})
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            tmp_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=sub_env,
+        )
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return {
+                "ok": False,
+                "exit_code": -1,
+                "stdout": "",
+                "stderr": "",
+                "result": None,
+                "elapsed_ms": int((time.perf_counter() - start) * 1000),
+                "error": f"code execution timed out after {timeout_sec}s",
+            }
+        stdout_str = out_b.decode("utf-8", errors="replace")
+        stderr_str = err_b.decode("utf-8", errors="replace")
+        parsed_result: Any = None
+        try:
+            parsed_result = json.loads(stdout_str.strip()) if stdout_str.strip() else None
+        except Exception:
+            parsed_result = None
+        return {
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "stdout": stdout_str,
+            "stderr": stderr_str,
+            "result": parsed_result,
+            "elapsed_ms": int((time.perf_counter() - start) * 1000),
+            "error": None if proc.returncode == 0 else (stderr_str.strip()[:400] or f"exit_code={proc.returncode}"),
+        }
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+@app.post("/compute")
+async def compute_hmac(request: Request) -> JSONResponse:
+    secret = os.getenv("FLEET_COMPUTE_KEY", "").strip()
+    if not secret:
+        return JSONResponse(status_code=503, content={"error": "worker signing key is missing"})
+
+    ts = request.headers.get("x-fleet-time", "")
+    sig = request.headers.get("x-fleet-signature", "")
+    if not re.fullmatch(r"\d{10}", ts) or not re.fullmatch(r"[0-9a-f]{64}", sig):
+        return JSONResponse(status_code=401, content={"error": "missing or malformed signature headers"})
+    if abs(time.time() - int(ts)) > 90:
+        return JSONResponse(status_code=401, content={"error": "request timestamp is outside the accepted window"})
+
+    raw_body = await request.body()
+    if len(raw_body) > 512 * 1024:
+        return JSONResponse(status_code=413, content={"error": "job exceeds size limit"})
+
+    expected_sig = hmac.new(secret.encode("utf-8"), f"{ts}\n".encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_sig, sig):
+        return JSONResponse(status_code=401, content={"error": "invalid signature"})
+
+    try:
+        job = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "invalid JSON"})
+
+    if (
+        not isinstance(job, dict)
+        or not isinstance(job.get("id"), str)
+        or not re.fullmatch(r"[0-9a-f]{32}", job["id"])
+        or not isinstance(job.get("input"), dict)
+    ):
+        return JSONResponse(status_code=422, content={"error": "invalid job"})
+
+    job_id = job["id"]
+    task = job.get("task")
+    inp = job["input"]
+    supported = ["sha256", "deduplicate", "select_fields", "count_by", "extract", "fetch", "run_code"]
+
+    if task == "health":
+        return JSONResponse(status_code=200, content={"id": job_id, "result": supported})
+    if not isinstance(task, str) or task not in supported:
+        return JSONResponse(status_code=422, content={"id": job_id, "error": "unsupported task"})
+
+    try:
+        if task == "sha256":
+            text = inp.get("text")
+            if not isinstance(text, str):
+                raise ValueError("text must be a string")
+            out: Any = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        elif task == "deduplicate":
+            items = inp.get("items")
+            if not isinstance(items, list) or len(items) > 5000:
+                raise ValueError("invalid items")
+            seen_s: set[str] = set()
+            out = []
+            for it in items:
+                s = json.dumps(it, sort_keys=True, separators=(",", ":"))
+                if s not in seen_s:
+                    seen_s.add(s)
+                    out.append(it)
+        elif task == "select_fields":
+            records = inp.get("records")
+            fields = inp.get("fields")
+            if (
+                not isinstance(records, list)
+                or len(records) > 5000
+                or not isinstance(fields, list)
+                or len(fields) > 64
+                or not all(isinstance(f, str) for f in fields)
+            ):
+                raise ValueError("invalid records or fields")
+            out = []
+            for rec in records:
+                if not isinstance(rec, dict):
+                    raise ValueError("each record must be an object")
+                out.append({f: rec[f] for f in fields if f in rec})
+        elif task == "count_by":
+            records = inp.get("records")
+            field = inp.get("field")
+            if not isinstance(records, list) or len(records) > 5000 or not isinstance(field, str):
+                raise ValueError("invalid records or field")
+            counts: dict[Any, int] = {}
+            for rec in records:
+                if isinstance(rec, dict) and field in rec:
+                    val = rec[field]
+                    if val is None or isinstance(val, (str, int, float, bool)):
+                        counts[val] = counts.get(val, 0) + 1
+            out = [{"value": k, "count": v} for k, v in counts.items()]
+        elif task == "extract":
+            out = _extract_html(inp.get("html"), inp.get("pattern"), str(inp.get("flags") or "g"), int(inp.get("max_matches") or 500))
+        elif task == "run_code":
+            out = await _run_code_payload(inp)
+        elif task == "fetch":
+            req_model = ExecuteRequest.model_validate(
+                {
+                    "request_id": job_id,
+                    "url": inp.get("url"),
+                    "method": inp.get("method", "GET"),
+                    "headers": inp.get("headers") or {},
+                    "params": inp.get("params") or {},
+                    "body": inp.get("body"),
+                    "json_body": inp.get("json_body"),
+                    "timeout_sec": inp.get("timeout_sec", DEFAULT_TIMEOUT_SEC),
+                    "follow_redirects": inp.get("follow_redirects", True),
+                    "render_js": inp.get("render_js", False),
+                    "return_body": inp.get("return_body", True),
+                }
+            )
+            method = (req_model.method or "GET").strip().upper()
+            if method not in SUPPORTED_METHODS:
+                raise ValueError(f"unsupported method: {method}")
+            parsed = urlsplit(req_model.url)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise ValueError("invalid url: must include http:// or https://")
+            target_url = _merge_url_params(req_model.url, req_model.params)
+            t_sec = max(1.0, min(float(req_model.timeout_sec or DEFAULT_TIMEOUT_SEC), MAX_TIMEOUT_SEC))
+            if req_model.render_js:
+                if not ENABLE_PLAYWRIGHT:
+                    raise RuntimeError("render_js requested but ENABLE_PLAYWRIGHT is not enabled")
+                res = await _run_playwright(req_model, method, target_url, t_sec)
+            else:
+                res = await _run_httpx(req_model, method, target_url, t_sec)
+            out = {
+                "upstream_status": res.upstream_status,
+                "final_url": res.final_url,
+                "headers": res.headers,
+                "body_text": res.body_text,
+                "body_base64": res.body_base64,
+                "elapsed_ms": res.elapsed_ms,
+            }
+            if inp.get("extract_pattern") and isinstance(res.body_text, str):
+                out["extracted"] = _extract_html(res.body_text, inp["extract_pattern"], str(inp.get("extract_flags") or "g"))
+                if inp.get("drop_html_after_extract"):
+                    out["body_text"] = None
+        else:
+            raise ValueError("unsupported task")
+        return JSONResponse(status_code=200, content={"id": job_id, "result": out})
+    except Exception as exc:
+        return JSONResponse(status_code=422, content={"id": job_id, "error": f"{type(exc).__name__}: {exc}"})
 
 
 if __name__ == "__main__":
